@@ -828,8 +828,10 @@ def scrape_new_divar_jobs(
             return full_jobs, None, stats
 
     except Exception as e:
+        safe_detail = re.sub(r"vless://\S+", "vless://<redacted>", str(e))[:240]
+        detail_suffix = f" ({safe_detail})" if safe_detail else ""
         return (
             [],
-            f"خطا در اتصال یا اسکرپ دیوار از طریق پروکسی ایران: {type(e).__name__}",
+            f"خطا در اتصال یا اسکرپ دیوار از طریق پروکسی ایران: {type(e).__name__}{detail_suffix}",
             {"elapsed_sec": round(time.perf_counter() - t_start, 2)},
         )

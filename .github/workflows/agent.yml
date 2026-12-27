@@ -47,7 +47,7 @@ jobs:
 
       - name: Install Xray-core for Iran VLESS proxy
         run: |
-          curl -sL https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip -o /tmp/xray.zip
+          curl -fsSL https://github.com/XTLS/Xray-core/releases/download/v26.12.22/Xray-linux-64.zip -o /tmp/xray.zip
           unzip -q -o /tmp/xray.zip xray -d /usr/local/bin/
           chmod +x /usr/local/bin/xray
           rm -f /tmp/xray.zip

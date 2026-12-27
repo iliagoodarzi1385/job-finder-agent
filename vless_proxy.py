@@ -24,9 +24,11 @@ def _find_free_port() -> int:
         return int(s.getsockname()[1])
 
 
-def _wait_for_port(port: int, timeout: float = 8.0) -> bool:
+def _wait_for_port(port: int, timeout: float = 8.0, proc: subprocess.Popen | None = None) -> bool:
     deadline = time.time() + timeout
     while time.time() < deadline:
+        if proc is not None and proc.poll() is not None:
+            return False
         try:
             with socket.create_connection(("127.0.0.1", port), timeout=0.4):
                 return True
@@ -78,9 +80,14 @@ def parse_vless_uri_to_xray_config(vless_uri: str, local_http_port: int) -> dict
     alpn_raw = qget("alpn", "")
     allow_insecure = qget("allowInsecure", "0").lower() in ("1", "true", "yes")
 
-    user_obj: dict = {"id": user_id, "encryption": encryption}
+    outbound_settings: dict = {
+        "address": host,
+        "port": int(port),
+        "id": user_id,
+        "encryption": encryption,
+    }
     if flow:
-        user_obj["flow"] = flow
+        outbound_settings["flow"] = flow
 
     stream_settings: dict = {"network": network}
 
@@ -136,15 +143,7 @@ def parse_vless_uri_to_xray_config(vless_uri: str, local_http_port: int) -> dict
             {
                 "tag": "vless-iran",
                 "protocol": "vless",
-                "settings": {
-                    "vnext": [
-                        {
-                            "address": host,
-                            "port": int(port),
-                            "users": [user_obj],
-                        }
-                    ]
-                },
+                "settings": outbound_settings,
                 "streamSettings": stream_settings,
             }
         ],
@@ -208,15 +207,18 @@ def managed_proxy(raw_proxy: str | None = None):
         err_file = open(err_path, "wb")
         proc = subprocess.Popen(
             [xray_bin, "run", "-c", cfg_path],
-            stdout=subprocess.DEVNULL,
+            stdout=err_file,
             stderr=err_file,
         )
-        if not _wait_for_port(port, timeout=8.0):
+        if not _wait_for_port(port, timeout=8.0, proc=proc):
             err_out = ""
             try:
                 err_file.flush()
                 with open(err_path, "r", encoding="utf-8", errors="replace") as rf:
-                    err_out = rf.read()[:300]
+                    lines = [ln.strip() for ln in rf.read().splitlines() if ln.strip()]
+                # فقط خط خطای نهایی بدون اطلاعات حساس مسیر/پیکربندی
+                tail = " | ".join(lines[-2:]) if lines else ""
+                err_out = tail[:300]
             except OSError:
                 pass
             raise RuntimeError(f"Xray نتوانست روی پورت محلی {port} آماده شود. {err_out}")
