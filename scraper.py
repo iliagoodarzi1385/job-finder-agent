@@ -570,6 +570,8 @@ async def _scrape_via_direct_api_async(
         )
         sem = asyncio.Semaphore(DETAIL_FETCH_CONCURRENCY)
         pace_lock = asyncio.Lock()
+        current_interval = float(DETAIL_FETCH_MIN_INTERVAL_SEC)
+        clean_streak = 0
         next_launch_at = 0.0
         cooldown_until = 0.0
         succeeded: list[dict] = []
@@ -583,12 +585,12 @@ async def _scrape_via_direct_api_async(
                 now = time.perf_counter()
                 target = max(now, next_launch_at, cooldown_until)
                 wait_s = target - now
-                next_launch_at = target + DETAIL_FETCH_MIN_INTERVAL_SEC
+                next_launch_at = target + current_interval
             if wait_s > 0:
                 await asyncio.sleep(wait_s)
 
         async def _fetch_detail(job: dict):
-            nonlocal rate_limit_hits, completed_count, cooldown_until
+            nonlocal rate_limit_hits, completed_count, cooldown_until, current_interval, clean_streak
             url = DIVAR_DETAIL_API_BASE + job["id"]
             async with sem:
                 handled = False
@@ -604,6 +606,10 @@ async def _scrape_via_direct_api_async(
                             break
 
                         if resp.status_code == 200:
+                            clean_streak += 1
+                            if clean_streak >= 30 and current_interval > 0.30:
+                                current_interval = max(0.30, round(current_interval - 0.02, 3))
+                                clean_streak = 0
                             title, full_text = extract_full_text_from_divar_json(resp.json())
                             if full_text:
                                 if title:
@@ -618,6 +624,8 @@ async def _scrape_via_direct_api_async(
                             break
                         if resp.status_code == 429:
                             rate_limit_hits += 1
+                            clean_streak = 0
+                            current_interval = min(0.75, round(current_interval + 0.06, 3))
                             # توقف کوتاه و هماهنگ برای همه ورکرها تا موج 429 فوراً بخوابد
                             pause_s = min(10.0, 2.5 * attempt + random.uniform(0.3, 1.0))
                             cooldown_until = max(cooldown_until, time.perf_counter() + pause_s)

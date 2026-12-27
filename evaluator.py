@@ -145,24 +145,24 @@ class UnifiedCycleResult(BaseModel):
 
 # --- امبدینگ دسته‌ای هوشمند با Gemini Embedding 2 (مدیریت خودکار زیر سقف 30K TPM) ---
 
-def embed_texts(texts: list[str], max_wall_seconds: float = 140.0) -> list[list[float]]:
+def embed_texts(texts: list[str], max_wall_seconds: float = 95.0) -> list[list[float]]:
     """
     تبدیل متن‌ها به بردارهای امبدینگ جداگانه با gemini-embedding-2.
-    با کنترل پنجره ۶۰ ثانیه‌ای زیر 30K TPM و سقف زمانی ایمن تا هرگز اجرای کل را معطل نکند.
+    با برآورد دقیق توکن فارسی (~1.15 توکن/کاراکتر برای امبدینگ) جهت جلوگیری از 429 و سقف زمانی ایمن.
     """
     if not texts:
         return []
 
     t_start = time.perf_counter()
-    cleaned = [(t or "").strip()[:1000] or "empty" for t in texts]
+    cleaned = [(t or "").strip()[:800] or "empty" for t in texts]
 
-    # تقسیم هوشمند بر اساس تخمین توکن زیر سقف 30K TPM (حداکثر ۱۰۰ آیتم در هر درخواست API گوگل)
+    # تقسیم هوشمند بر اساس تخمین دقیق‌تر توکن برای gemini-embedding-2 (زیر سقف 30K TPM و حداکثر ۱۰۰ آیتم در هر درخواست)
     chunks: list[tuple[list[str], int]] = []
     current_chunk: list[str] = []
     current_tokens = 0
     for txt in cleaned:
-        est = _estimate_tokens(txt)
-        if current_chunk and (current_tokens + est > EMBEDDING_SAFE_TOKENS_PER_CHUNK or len(current_chunk) >= 100):
+        est = max(1, int(len(txt) * 1.15))
+        if current_chunk and (current_tokens + est > EMBEDDING_SAFE_TOKENS_PER_CHUNK or len(current_chunk) >= 90):
             chunks.append((current_chunk, current_tokens))
             current_chunk = []
             current_tokens = 0
@@ -182,8 +182,8 @@ def embed_texts(texts: list[str], max_wall_seconds: float = 140.0) -> list[list[
             _log(f"[WARN] Embedding soft time budget ({int(max_wall_seconds)}s) reached at chunk {idx}/{len(chunks)}; falling back to lexical for remaining items.")
             break
 
-        # اگر با ارسال این تکه از ~26K توکن در این دقیقه رد می‌شویم، فقط به اندازه باقی‌مانده دقیقه صبر می‌کنیم
-        if window_tokens > 0 and window_tokens + est_tok > 26000:
+        # اگر با ارسال این تکه از ~25K توکن در این دقیقه رد می‌شویم، فقط به اندازه باقی‌مانده دقیقه صبر می‌کنیم
+        if window_tokens > 0 and window_tokens + est_tok > 25000:
             elapsed_w = time.perf_counter() - window_start
             if elapsed_w < 61.0:
                 pause_s = round(61.5 - elapsed_w, 1)
@@ -291,24 +291,34 @@ def _call_tier(tier: dict, system_instruction: str, payload_json: str) -> Unifie
     schema_dict = UnifiedCycleResult.model_json_schema()
 
     if tier["type"] == "model":
-        client = _get_client()
-        interaction = client.interactions.create(
+        # استفاده از generate_content_stream با include_thoughts=True:
+        # ۱) در زمان شلوغی سرور گوگل (503) ظرف ~۲۰ ثانیه خطا را می‌دهد و فوراً سراغ مدل جایگزین می‌رود (برخلاف interactions که ۳۸۰ ثانیه گیر می‌کرد)
+        # ۲) حین تفکر و تولید JSON پیوسته تکه دیتا استریم می‌کند تا تایم‌اوت شبکه Azure/httpx هرگز فعال نشود
+        client = _get_client(timeout_ms=150_000)
+        resp_stream = client.models.generate_content_stream(
             model=tier["name"],
-            system_instruction=system_instruction,
-            input=payload_json,
-            generation_config={"thinking_level": THINKING_LEVEL},
-            response_format={
-                "type": "text",
-                "mime_type": "application/json",
-                "schema": schema_dict,
-            },
-            store=False,
+            contents=payload_json,
+            config=types.GenerateContentConfig(
+                system_instruction=system_instruction,
+                thinking_config=types.ThinkingConfig(
+                    thinking_level=THINKING_LEVEL.upper(),
+                    include_thoughts=True,
+                ),
+                response_mime_type="application/json",
+                response_schema=UnifiedCycleResult,
+            ),
         )
-        raw_text = _extract_interaction_text(interaction)
+        text_parts: list[str] = []
+        for ch in resp_stream:
+            if ch.candidates and ch.candidates[0].content and ch.candidates[0].content.parts:
+                for p in ch.candidates[0].content.parts:
+                    if not getattr(p, "thought", False) and getattr(p, "text", None):
+                        text_parts.append(p.text)
+        raw_text = "".join(text_parts).strip()
         return UnifiedCycleResult.model_validate_json(_extract_json_string(raw_text))
 
     if tier["type"] == "agent":
-        client = _get_client(api_version="v1beta")
+        client = _get_client(api_version="v1beta", timeout_ms=180_000)
         agent_instruction = (
             f"{system_instruction}\n\n"
             "--- الزام خروجی دقیق برای ایجنت ---\n"
@@ -324,6 +334,7 @@ def _call_tier(tier: dict, system_instruction: str, payload_json: str) -> Unifie
             environment="remote",
             system_instruction=agent_instruction,
             input=payload_json,
+            timeout=180.0,
         )
         raw_text = _extract_interaction_text(interaction)
         return UnifiedCycleResult.model_validate_json(_extract_json_string(raw_text))

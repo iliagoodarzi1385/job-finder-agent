@@ -23,7 +23,7 @@ jobs:
   run-agent:
     if: github.event_name != 'schedule' || vars.EXTERNAL_CRON_ENABLED != 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
 
     steps:
       - name: Checkout public engine repository
@@ -66,7 +66,9 @@ jobs:
         run: python -u main.py
 
       - name: Commit updated memory strictly to private data repository
+        if: always()
         run: |
+          [ -d data/.git ] || exit 0
           cd data
           git config user.name "job-hunter-bot"
           git config user.email "bot@users.noreply.github.com"

@@ -22,6 +22,7 @@ from memory import (
     get_scan_since_timestamp,
     get_seen_job_ids,
     get_today_api_usage,
+    get_vector_counts,
     init_db,
     log_feedback,
     read_text_file,
@@ -123,8 +124,6 @@ def main():
         send_alert(scrape_error, photo_path="debug_blocked.png")
         new_jobs = []
     else:
-        # فقط وقتی اسکرپ سالم تمام شد، زمان شروع این نوبت ذخیره می‌شود تا هیچ بازه‌ای در خطای موقت جا نماند
-        set_last_scan_started_timestamp(scan_started_ts)
         if scrape_stats.get("failed_details", 0) > 0:
             send_alert(
                 f"در این نوبت دریافت متن کامل {scrape_stats['failed_details']} آگهی پس از چند تلاش ناموفق بود "
@@ -132,14 +131,20 @@ def main():
             )
 
     if not new_jobs and not pending_feedbacks:
+        if not scrape_error:
+            set_last_scan_started_timestamp(scan_started_ts)
         _log("[INFO] No new feedbacks and no new jobs; exiting with 0 Gemini requests.")
         return
 
-    # گام ۳: امبدینگ دسته‌ای آگهی‌های جدید (با مدیریت خودکار زیر 30K TPM) + تشخیص بازنشر معنایی
+    # گام ۳: امبدینگ هوشمند پیش از جمنای (فقط وقتی حافظه برداری قبلی غیرخالی است؛ روی دیتابیس خالی ۰ ثانیه وقت می‌گیرد)
+    job_vec_count, fb_vec_count = get_vector_counts()
     job_vectors: list[list[float]] = []
     if new_jobs:
-        job_texts = [f"{j['title']}\n{j['raw_text'][:EMBEDDING_JOB_CHAR_LIMIT]}" for j in new_jobs]
-        job_vectors = embed_texts(job_texts)
+        if job_vec_count > 0 or fb_vec_count > 0:
+            job_texts = [f"{j['title']}\n{j['raw_text'][:EMBEDDING_JOB_CHAR_LIMIT]}" for j in new_jobs]
+            job_vectors = embed_texts(job_texts, max_wall_seconds=95.0)
+        else:
+            _log("[INFO] Vector store empty; skipping pre-Gemini bulk embedding (relevant jobs will be embedded post-eval).")
 
         for idx, job in enumerate(new_jobs):
             vec = job_vectors[idx] if idx < len(job_vectors) else None
@@ -165,6 +170,7 @@ def main():
 
     sendable_records: list[dict] = []
     rejected_count = 0
+    chunks_succeeded = 0
     tpm_window_start = time.perf_counter()
     tpm_window_tokens = 0
 
@@ -193,6 +199,7 @@ def main():
                 entity_reputations=entity_reps,
                 anchor_examples=all_anchors,
             )
+            chunks_succeeded += 1
         except Exception as e:
             _log(f"[ERROR] Unified cycle failed on chunk {chunk_idx + 1}: {type(e).__name__}")
             send_alert(f"خطا در تحلیل یکپارچه (تمام مدل‌های زنجیره جایگزین ناموفق بودند): {e}")
@@ -252,6 +259,18 @@ def main():
                 embedding=job.get("_embedding"),
                 tier_label=LABEL_UNSUITABLE_JOB,
             )
+
+    # امبدینگ سریع آگهی‌های برگزیده/مرزی که هنوز بردار ندارند (معمولاً زیر ۱۰۰ مورد = ۱ درخواست ۱ ثانیه‌ای)
+    need_emb_recs = [r for r in sendable_records if not r["job"].get("_embedding")]
+    if need_emb_recs:
+        post_texts = [f"{r['job']['title']}\n{r['job']['raw_text'][:EMBEDDING_JOB_CHAR_LIMIT]}" for r in need_emb_recs]
+        post_vecs = embed_texts(post_texts, max_wall_seconds=45.0)
+        for rec, vec in zip(need_emb_recs, post_vecs):
+            rec["job"]["_embedding"] = vec
+
+    # فقط وقتی تمام بسته‌ها سالم تحلیل شدند، زمان شروع این نوبت را جلو می‌بریم تا هیچ آگهی‌ای در اختلال ۵۰۳ گوگل جا نماند
+    if not scrape_error and chunks_succeeded == len(chunks):
+        set_last_scan_started_timestamp(scan_started_ts)
 
     # تغییر ۲ کد: مرتب‌سازی سراسری تمام آگهی‌های ارسالی نوبت بر اساس امتیاز (نزولی: بالاترین امتیاز اول)
     sendable_records.sort(key=lambda it: it["ev"].fit_probability, reverse=True)

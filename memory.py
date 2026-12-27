@@ -217,6 +217,21 @@ def get_seen_job_ids() -> set[str]:
         conn.close()
 
 
+def get_vector_counts() -> tuple[int, int]:
+    """تعداد بردارهای ذخیره‌شده در جداول sqlite-vec برای جلوگیری از امبدینگ اضافی وقتی حافظه هنوز خالی است."""
+    conn, vec_ready = _connect()
+    try:
+        if not vec_ready:
+            return 0, 0
+        j_cnt = int(conn.execute("SELECT COUNT(*) FROM job_embeddings_vec").fetchone()[0])
+        f_cnt = int(conn.execute("SELECT COUNT(*) FROM feedback_embeddings_vec").fetchone()[0])
+        return j_cnt, f_cnt
+    except Exception:
+        return 0, 0
+    finally:
+        conn.close()
+
+
 def get_bot_state(key: str, default: str = "") -> str:
     conn, _ = _connect()
     try:
