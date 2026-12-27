@@ -145,7 +145,7 @@ class UnifiedCycleResult(BaseModel):
 
 # --- امبدینگ دسته‌ای هوشمند با Gemini Embedding 2 (مدیریت خودکار زیر سقف 30K TPM) ---
 
-def embed_texts(texts: list[str], max_wall_seconds: float = 210.0) -> list[list[float]]:
+def embed_texts(texts: list[str], max_wall_seconds: float = 140.0) -> list[list[float]]:
     """
     تبدیل متن‌ها به بردارهای امبدینگ جداگانه با gemini-embedding-2.
     با کنترل پنجره ۶۰ ثانیه‌ای زیر 30K TPM و سقف زمانی ایمن تا هرگز اجرای کل را معطل نکند.
@@ -154,15 +154,15 @@ def embed_texts(texts: list[str], max_wall_seconds: float = 210.0) -> list[list[
         return []
 
     t_start = time.perf_counter()
-    cleaned = [(t or "").strip()[:1500] or "empty" for t in texts]
+    cleaned = [(t or "").strip()[:1000] or "empty" for t in texts]
 
-    # تقسیم هوشمند بر اساس تخمین توکن زیر سقف 30K TPM
+    # تقسیم هوشمند بر اساس تخمین توکن زیر سقف 30K TPM (حداکثر ۱۰۰ آیتم در هر درخواست API گوگل)
     chunks: list[tuple[list[str], int]] = []
     current_chunk: list[str] = []
     current_tokens = 0
     for txt in cleaned:
         est = _estimate_tokens(txt)
-        if current_chunk and (current_tokens + est > EMBEDDING_SAFE_TOKENS_PER_CHUNK or len(current_chunk) >= 80):
+        if current_chunk and (current_tokens + est > EMBEDDING_SAFE_TOKENS_PER_CHUNK or len(current_chunk) >= 100):
             chunks.append((current_chunk, current_tokens))
             current_chunk = []
             current_tokens = 0
@@ -182,11 +182,14 @@ def embed_texts(texts: list[str], max_wall_seconds: float = 210.0) -> list[list[
             _log(f"[WARN] Embedding soft time budget ({int(max_wall_seconds)}s) reached at chunk {idx}/{len(chunks)}; falling back to lexical for remaining items.")
             break
 
-        # اگر با ارسال این تکه از ~25K توکن در این دقیقه رد می‌شویم، فقط به اندازه باقی‌مانده دقیقه صبر می‌کنیم
-        if window_tokens > 0 and window_tokens + est_tok > 25000:
+        # اگر با ارسال این تکه از ~26K توکن در این دقیقه رد می‌شویم، فقط به اندازه باقی‌مانده دقیقه صبر می‌کنیم
+        if window_tokens > 0 and window_tokens + est_tok > 26000:
             elapsed_w = time.perf_counter() - window_start
             if elapsed_w < 61.0:
                 pause_s = round(61.5 - elapsed_w, 1)
+                if (time.perf_counter() - t_start) + pause_s > max_wall_seconds:
+                    _log(f"[WARN] Embedding soft time budget ({int(max_wall_seconds)}s) reached before chunk {idx + 1}/{len(chunks)}; falling back to lexical for remaining items.")
+                    break
                 _log(f"[INFO] Embedding TPM pacing pause ({pause_s}s) before chunk {idx + 1}/{len(chunks)}")
                 time.sleep(pause_s)
             window_start = time.perf_counter()

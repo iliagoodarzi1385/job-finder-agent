@@ -31,30 +31,30 @@ def _is_configured() -> bool:
 
 def _post_telegram_message(payload: dict, timeout: int = 30) -> int | None:
     """ارسال امن پیام به تلگرام با مدیریت خودکار خطای محدودیت نرخ (429 retry_after)."""
-    for attempt in range(4):
+    for attempt in range(8):
         try:
             resp = httpx.post(f"{API_BASE}/sendMessage", json=payload, timeout=timeout)
             data = resp.json()
             if data.get("ok"):
-                time.sleep(0.15)
+                time.sleep(0.85)
                 return data["result"]["message_id"]
             if resp.status_code == 429:
                 retry_after = int((data.get("parameters") or {}).get("retry_after", 5))
-                time.sleep(min(retry_after + 1, 35))
+                time.sleep(min(retry_after + 1, 45))
                 continue
             if PRIVACY_LOGS:
-                print(f"[WARN] Telegram sendMessage failed (status={resp.status_code}).")
+                print(f"[WARN] Telegram sendMessage failed (status={resp.status_code}).", flush=True)
             else:
-                print("خطا در ارسال پیام تلگرام:", data)
+                print("خطا در ارسال پیام تلگرام:", data, flush=True)
             return None
         except Exception as exc:
-            if attempt < 3:
-                time.sleep(2 * (attempt + 1))
+            if attempt < 7:
+                time.sleep(2 * min(attempt + 1, 4))
                 continue
             if PRIVACY_LOGS:
-                print(f"[WARN] Telegram sendMessage exception ({type(exc).__name__}).")
+                print(f"[WARN] Telegram sendMessage exception ({type(exc).__name__}).", flush=True)
             else:
-                print("خطا در اتصال به تلگرام:", exc)
+                print("خطا در اتصال به تلگرام:", exc, flush=True)
             return None
     return None
 

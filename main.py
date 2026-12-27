@@ -165,17 +165,21 @@ def main():
 
     sendable_records: list[dict] = []
     rejected_count = 0
-    prev_chunk_started_at: float | None = None
+    tpm_window_start = time.perf_counter()
+    tpm_window_tokens = 0
 
     for chunk_idx, chunk in enumerate(chunks):
-        # مدیریت هوشمند 250K TPM بین بسته‌ها تا بسته ۲ بی‌دلیل به 429 نخورد و سهمیه هلیوم حفظ شود
-        if chunk_idx > 0 and prev_chunk_started_at is not None:
-            elapsed_since_prev = time.perf_counter() - prev_chunk_started_at
-            if elapsed_since_prev < 62.0:
-                pause_s = round(62.5 - elapsed_since_prev, 1)
+        est_chunk_tokens = base_tokens + sum(_estimate_tokens(j["title"] + j["raw_text"]) for j in chunk)
+        # مدیریت هوشمند پنجره ۶۰ ثانیه‌ای 250K TPM: فقط وقتی جمع توکن دقیقه از ۲۲۰K بگذرد صبر می‌کند
+        if chunk_idx > 0 and tpm_window_tokens + est_chunk_tokens > 220000:
+            elapsed_w = time.perf_counter() - tpm_window_start
+            if elapsed_w < 62.0:
+                pause_s = round(62.5 - elapsed_w, 1)
                 _log(f"[INFO] Gemini TPM pacing pause ({pause_s}s) before chunk {chunk_idx + 1}/{len(chunks)}...")
                 time.sleep(pause_s)
-        prev_chunk_started_at = time.perf_counter()
+            tpm_window_start = time.perf_counter()
+            tpm_window_tokens = 0
+        tpm_window_tokens += est_chunk_tokens
 
         chunk_feedbacks = pending_feedbacks if chunk_idx == 0 else []
         chunk_map = {j["id"]: j for j in chunk}
@@ -254,6 +258,10 @@ def main():
 
     top_records = [it for it in sendable_records if it["ev"].fit_probability >= TOP_JOB_THRESHOLD]
     good_records = [it for it in sendable_records if it["ev"].fit_probability < TOP_JOB_THRESHOLD]
+    _log(
+        f"[INFO] Telegram phase start | to_send={len(sendable_records)} "
+        f"(top={len(top_records)}, good={len(good_records)})"
+    )
 
     total_sent = 0
     divider_sent = False

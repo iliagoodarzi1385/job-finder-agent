@@ -12,6 +12,7 @@ import httpx
 
 from config import (
     DETAIL_FETCH_CONCURRENCY,
+    DETAIL_FETCH_MIN_INTERVAL_SEC,
     DETAIL_FETCH_RETRIES,
     load_target_urls,
 )
@@ -561,42 +562,73 @@ async def _scrape_via_direct_api_async(
                 payload["pagination_data"] = pag_data
                 await asyncio.sleep(random.uniform(0.10, 0.25))
 
-        # دریافت هم‌زمان و کنترل‌شده متن ۱۰۰٪ کامل تک‌تک آگهی‌های جدید
+        # دریافت هم‌زمان با تنظیم‌کننده نرخ (Rate Pacer) و توقف هماهنگ در صورت 429 تا دیوار محدود نکند
         print(
-            f"[INFO] Scraper details start: fetching {len(all_candidates)} full-text jobs (concurrency={DETAIL_FETCH_CONCURRENCY})...",
+            f"[INFO] Scraper details start: fetching {len(all_candidates)} full-text jobs "
+            f"(concurrency={DETAIL_FETCH_CONCURRENCY}, interval={DETAIL_FETCH_MIN_INTERVAL_SEC}s)...",
             flush=True,
         )
         sem = asyncio.Semaphore(DETAIL_FETCH_CONCURRENCY)
+        pace_lock = asyncio.Lock()
+        next_launch_at = 0.0
+        cooldown_until = 0.0
         succeeded: list[dict] = []
         failed: list[dict] = []
         completed_count = 0
         total_to_fetch = len(all_candidates)
 
+        async def _wait_for_slot():
+            nonlocal next_launch_at
+            async with pace_lock:
+                now = time.perf_counter()
+                target = max(now, next_launch_at, cooldown_until)
+                wait_s = target - now
+                next_launch_at = target + DETAIL_FETCH_MIN_INTERVAL_SEC
+            if wait_s > 0:
+                await asyncio.sleep(wait_s)
+
         async def _fetch_detail(job: dict):
-            nonlocal rate_limit_hits, completed_count
+            nonlocal rate_limit_hits, completed_count, cooldown_until
             url = DIVAR_DETAIL_API_BASE + job["id"]
             async with sem:
                 handled = False
                 try:
-                    resp = await _request_with_retry(
-                        client,
-                        "GET",
-                        url,
-                        max_attempts=DETAIL_FETCH_RETRIES,
-                    )
-                    if resp.status_code == 200:
-                        title, full_text = extract_full_text_from_divar_json(resp.json())
-                        if full_text:
-                            if title:
-                                job["title"] = title
-                            job["raw_text"] = full_text  # متن ۱۰۰٪ کامل، بدون برش ۵۰۰۰ کاراکتر
-                            succeeded.append(job)
+                    for attempt in range(1, DETAIL_FETCH_RETRIES + 1):
+                        await _wait_for_slot()
+                        try:
+                            resp = await client.get(url)
+                        except (httpx.TimeoutException, httpx.TransportError):
+                            if attempt < DETAIL_FETCH_RETRIES:
+                                await asyncio.sleep(1.2 * attempt + random.uniform(0.1, 0.4))
+                                continue
+                            break
+
+                        if resp.status_code == 200:
+                            title, full_text = extract_full_text_from_divar_json(resp.json())
+                            if full_text:
+                                if title:
+                                    job["title"] = title
+                                job["raw_text"] = full_text  # متن ۱۰۰٪ کامل، بدون برش ۵۰۰۰ کاراکتر
+                                succeeded.append(job)
+                                handled = True
+                            break
+                        if resp.status_code == 404:
+                            # آگهی توسط دیوار یا کارفرما حذف شده است
                             handled = True
-                    elif resp.status_code == 404:
-                        # آگهی توسط دیوار یا کارفرما حذف شده است
-                        handled = True
-                    elif resp.status_code == 429:
-                        rate_limit_hits += 1
+                            break
+                        if resp.status_code == 429:
+                            rate_limit_hits += 1
+                            # توقف کوتاه و هماهنگ برای همه ورکرها تا موج 429 فوراً بخوابد
+                            pause_s = min(10.0, 2.5 * attempt + random.uniform(0.3, 1.0))
+                            cooldown_until = max(cooldown_until, time.perf_counter() + pause_s)
+                            if attempt < DETAIL_FETCH_RETRIES:
+                                await asyncio.sleep(pause_s)
+                                continue
+                            break
+                        if 500 <= resp.status_code < 600 and attempt < DETAIL_FETCH_RETRIES:
+                            await asyncio.sleep(1.5 * attempt)
+                            continue
+                        break
                 except Exception:
                     pass
                 finally:
