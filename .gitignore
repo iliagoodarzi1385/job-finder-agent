@@ -1,0 +1,8 @@
+data/
+storage_state.json
+session_b64.txt
+.env
+.venv/
+__pycache__/
+*.pyc
+debug_blocked.png

@@ -1,0 +1,73 @@
+name: Job Hunter AI Agent
+
+on:
+  schedule:
+    # دقیقه ۳۰ هر ۲ ساعت به وقت UTC = دقیقاً 00:00، 02:00، 04:00 ... 22:00 به وقت ایران
+    # با فعال بودن EXTERNAL_CRON_ENABLED=true این کران داخلی خودکار رد می‌شود و فقط cron-job.org اجرا می‌کند.
+    - cron: '30 */2 * * *'
+  workflow_dispatch:
+    inputs:
+      trigger_source:
+        description: 'منبع اجرا (manual یا cron-job.org)'
+        required: false
+        default: 'manual'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: job-hunter-agent-lock
+  cancel-in-progress: false
+
+jobs:
+  run-agent:
+    if: github.event_name != 'schedule' || vars.EXTERNAL_CRON_ENABLED != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout public engine repository
+        uses: actions/checkout@v4
+
+      - name: Checkout private data repository into data/
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.DATA_REPO || 'iliagoodarzi1385/job-finder-data' }}
+          token: ${{ secrets.DATA_REPO_TOKEN }}
+          path: data
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - name: Install Xray-core for Iran VLESS proxy
+        run: |
+          curl -sL https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip -o /tmp/xray.zip
+          unzip -q -o /tmp/xray.zip xray -d /usr/local/bin/
+          chmod +x /usr/local/bin/xray
+          rm -f /tmp/xray.zip
+          xray version | head -n 1
+
+      - name: Run AI Agent (Privacy-Safe Logs)
+        env:
+          PRIVACY_LOGS: 'true'
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
+          TELEGRAM_GROUP_ID: ${{ secrets.TELEGRAM_GROUP_ID }}
+          JOB_SITE_STORAGE_B64: ${{ secrets.JOB_SITE_STORAGE_B64 }}
+          IRAN_PROXY: ${{ secrets.IRAN_PROXY }}
+        run: python main.py
+
+      - name: Commit updated memory strictly to private data repository
+        run: |
+          cd data
+          git config user.name "job-hunter-bot"
+          git config user.email "bot@users.noreply.github.com"
+          git add .
+          git diff --staged --quiet || (git commit -m "chore: update agent memory and seen jobs" && git pull --rebase origin "${DATA_BRANCH:-main}" && git push origin HEAD:main)
