@@ -43,9 +43,9 @@ from telegram_io import (
 
 def _log(public_msg: str, verbose_msg: str | None = None):
     if PRIVACY_LOGS or not verbose_msg:
-        print(public_msg)
+        print(public_msg, flush=True)
     else:
-        print(verbose_msg)
+        print(verbose_msg, flush=True)
 
 
 def _collect_and_embed_feedbacks() -> list[dict]:
@@ -165,8 +165,18 @@ def main():
 
     sendable_records: list[dict] = []
     rejected_count = 0
+    prev_chunk_started_at: float | None = None
 
     for chunk_idx, chunk in enumerate(chunks):
+        # مدیریت هوشمند 250K TPM بین بسته‌ها تا بسته ۲ بی‌دلیل به 429 نخورد و سهمیه هلیوم حفظ شود
+        if chunk_idx > 0 and prev_chunk_started_at is not None:
+            elapsed_since_prev = time.perf_counter() - prev_chunk_started_at
+            if elapsed_since_prev < 62.0:
+                pause_s = round(62.5 - elapsed_since_prev, 1)
+                _log(f"[INFO] Gemini TPM pacing pause ({pause_s}s) before chunk {chunk_idx + 1}/{len(chunks)}...")
+                time.sleep(pause_s)
+        prev_chunk_started_at = time.perf_counter()
+
         chunk_feedbacks = pending_feedbacks if chunk_idx == 0 else []
         chunk_map = {j["id"]: j for j in chunk}
         # خواندن تازه اعتبار شرکت‌ها در ابتدای هر دسته (اگر بیش از ۱ دسته بود تغییرات دسته ۱ اعمال می‌شود)
@@ -193,10 +203,12 @@ def main():
         if chunk_feedbacks:
             _apply_reflection_outputs(cycle_result.reflection, used_model_label, is_fallback)
 
+        returned_ids: set[str] = set()
         for ev in cycle_result.evaluations:
             job = chunk_map.get(ev.job_id)
-            if not job:
+            if not job or ev.job_id in returned_ids:
                 continue
+            returned_ids.add(ev.job_id)
 
             if ev.fit_probability >= SEND_THRESHOLD:
                 sendable_records.append(
@@ -220,6 +232,22 @@ def main():
                     embedding=job.get("_embedding"),
                     tier_label=LABEL_UNSUITABLE_JOB,
                 )
+
+        # ثبت آگهی‌هایی که متن کاملشان توسط مدل خوانده شد ولی به‌خاطر امتیاز قطعی زیر 0.12 در خروجی فشرده نیامدند
+        for job in chunk:
+            if job["id"] in returned_ids:
+                continue
+            rejected_count += 1
+            save_evaluated_job(
+                job=job,
+                fit_probability=0.05,
+                suspicion_level="none",
+                sent_to_telegram=False,
+                telegram_message_id=None,
+                decision_summary="بررسی کامل شد — زیر آستانه تناسب",
+                embedding=job.get("_embedding"),
+                tier_label=LABEL_UNSUITABLE_JOB,
+            )
 
     # تغییر ۲ کد: مرتب‌سازی سراسری تمام آگهی‌های ارسالی نوبت بر اساس امتیاز (نزولی: بالاترین امتیاز اول)
     sendable_records.sort(key=lambda it: it["ev"].fit_probability, reverse=True)

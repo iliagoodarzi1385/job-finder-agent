@@ -11,6 +11,7 @@ from config import (
     EMBEDDING_DIM,
     EMBEDDING_MODEL,
     EMBEDDING_SAFE_TOKENS_PER_CHUNK,
+    EVAL_OUTPUT_RETURN_THRESHOLD,
     MODEL_FALLBACK_CHAIN,
     PRIMARY_MODEL,
     PRIVACY_LOGS,
@@ -31,24 +32,24 @@ from memory import (
 
 def _log(public_msg: str, verbose_msg: str | None = None):
     if PRIVACY_LOGS or not verbose_msg:
-        print(public_msg)
+        print(public_msg, flush=True)
     else:
-        print(verbose_msg)
+        print(verbose_msg, flush=True)
 
 
 def _estimate_tokens(text: str) -> int:
-    """تخمین محافظه‌کارانه تعداد توکن برای متن فارسی/انگلیسی (برای مدیریت امن TPM گوگل)."""
+    """تخمین متعادل تعداد توکن برای متن فارسی/انگلیسی (برای مدیریت امن TPM گوگل)."""
     if not text:
         return 0
-    # متن فارسی معمولاً حدود 0.55 تا 0.75 توکن به ازای هر کاراکتر مصرف می‌کند
-    return max(1, int(len(text) * 0.75))
+    return max(1, int(len(text) * 0.55))
 
 
-def _get_client(api_version: str | None = None) -> genai.Client:
+def _get_client(api_version: str | None = None, timeout_ms: int = 240_000) -> genai.Client:
     api_key = os.environ["GEMINI_API_KEY"]
+    http_opts: dict = {"timeout": timeout_ms}
     if api_version:
-        return genai.Client(api_key=api_key, http_options={"api_version": api_version})
-    return genai.Client(api_key=api_key)
+        http_opts["api_version"] = api_version
+    return genai.Client(api_key=api_key, http_options=http_opts)
 
 
 # --- اسکیماهای خروجی ساختاریافته (یک درخواست یکپارچه برای کل نوبت) ---
@@ -128,40 +129,69 @@ class JobEvaluation(BaseModel):
 
 class UnifiedCycleResult(BaseModel):
     reflection: ReflectionBatchResult = Field(default_factory=ReflectionBatchResult)
-    evaluations: list[JobEvaluation] = Field(default_factory=list)
+    total_jobs_reviewed: int = Field(
+        default=0,
+        description="تعداد کل آگهی‌های موجود در لیست ورودی که متن کاملشان خوانده و ارزیابی شد",
+    )
+    evaluations: list[JobEvaluation] = Field(
+        default_factory=list,
+        description=(
+            "فقط آگهی‌هایی که پس از خواندن متن کامل، امتیاز fit_probability آن‌ها حداقل 0.12 باشد "
+            "(شامل همه آگهی‌های برتر، خوب و موارد مرزی نزدیک به آستانه ارسال). "
+            "آگهی‌هایی که واضحاً زیر 0.12 (نامناسب قطعی) هستند را در این لیست ننویس تا خروجی سریع و بدون قطع‌شدگی باشد."
+        ),
+    )
 
 
 # --- امبدینگ دسته‌ای هوشمند با Gemini Embedding 2 (مدیریت خودکار زیر سقف 30K TPM) ---
 
-def embed_texts(texts: list[str]) -> list[list[float]]:
+def embed_texts(texts: list[str], max_wall_seconds: float = 210.0) -> list[list[float]]:
     """
     تبدیل متن‌ها به بردارهای امبدینگ جداگانه با gemini-embedding-2.
-    اگر تعداد آگهی‌ها زیاد باشد، خودکار به تکه‌های زیر 14K توکن تقسیم می‌کند تا به سقف 30K TPM نخورد.
+    با کنترل پنجره ۶۰ ثانیه‌ای زیر 30K TPM و سقف زمانی ایمن تا هرگز اجرای کل را معطل نکند.
     """
     if not texts:
         return []
 
-    cleaned = [(t or "").strip()[:3000] or "empty" for t in texts]
+    t_start = time.perf_counter()
+    cleaned = [(t or "").strip()[:1500] or "empty" for t in texts]
 
     # تقسیم هوشمند بر اساس تخمین توکن زیر سقف 30K TPM
-    chunks: list[list[str]] = []
+    chunks: list[tuple[list[str], int]] = []
     current_chunk: list[str] = []
     current_tokens = 0
     for txt in cleaned:
         est = _estimate_tokens(txt)
-        if current_chunk and (current_tokens + est > EMBEDDING_SAFE_TOKENS_PER_CHUNK or len(current_chunk) >= 50):
-            chunks.append(current_chunk)
+        if current_chunk and (current_tokens + est > EMBEDDING_SAFE_TOKENS_PER_CHUNK or len(current_chunk) >= 80):
+            chunks.append((current_chunk, current_tokens))
             current_chunk = []
             current_tokens = 0
         current_chunk.append(txt)
         current_tokens += est
     if current_chunk:
-        chunks.append(current_chunk)
+        chunks.append((current_chunk, current_tokens))
 
+    _log(f"[INFO] Embedding {len(cleaned)} items in {len(chunks)} chunks...")
     all_vectors: list[list[float]] = []
-    client = _get_client()
+    client = _get_client(timeout_ms=60_000)
+    window_start = time.perf_counter()
+    window_tokens = 0
 
-    for idx, chunk in enumerate(chunks):
+    for idx, (chunk, est_tok) in enumerate(chunks):
+        if time.perf_counter() - t_start > max_wall_seconds:
+            _log(f"[WARN] Embedding soft time budget ({int(max_wall_seconds)}s) reached at chunk {idx}/{len(chunks)}; falling back to lexical for remaining items.")
+            break
+
+        # اگر با ارسال این تکه از ~25K توکن در این دقیقه رد می‌شویم، فقط به اندازه باقی‌مانده دقیقه صبر می‌کنیم
+        if window_tokens > 0 and window_tokens + est_tok > 25000:
+            elapsed_w = time.perf_counter() - window_start
+            if elapsed_w < 61.0:
+                pause_s = round(61.5 - elapsed_w, 1)
+                _log(f"[INFO] Embedding TPM pacing pause ({pause_s}s) before chunk {idx + 1}/{len(chunks)}")
+                time.sleep(pause_s)
+            window_start = time.perf_counter()
+            window_tokens = 0
+
         chunk_ok = False
         for attempt in range(3):
             try:
@@ -178,25 +208,25 @@ def embed_texts(texts: list[str]) -> list[list[float]]:
                 vecs = [list(emb.values) for emb in (result.embeddings or [])]
                 if len(vecs) == len(chunk):
                     all_vectors.extend(vecs)
+                    window_tokens += est_tok
                     chunk_ok = True
                     break
             except Exception as e:
                 msg = str(e).upper()
                 if "429" in msg or "RESOURCE_EXHAUSTED" in msg:
                     wait_s = 32 if attempt == 0 else 62
-                    _log(f"[INFO] Embedding TPM pause ({wait_s}s) on chunk {idx + 1}/{len(chunks)}")
+                    _log(f"[INFO] Embedding 429 pause ({wait_s}s) on chunk {idx + 1}/{len(chunks)}")
                     time.sleep(wait_s)
+                    window_start = time.perf_counter()
+                    window_tokens = 0
                     continue
                 _log(f"[WARN] Embedding chunk {idx + 1} failed ({type(e).__name__})", f"خطای امبدینگ: {e}")
                 break
 
         if not chunk_ok:
-            return []
+            break
 
-        # اگر بیش از ۲ تکه بود، مکث کوتاه برای جلوگیری از رد شدن از 30K TPM در یک دقیقه
-        if idx + 1 < len(chunks) and (idx + 1) % 2 == 0:
-            time.sleep(32)
-
+    _log(f"[INFO] Embedding finished: {len(all_vectors)}/{len(cleaned)} vectors in {time.perf_counter()-t_start:.1f}s")
     return all_vectors
 
 
@@ -376,6 +406,7 @@ def run_unified_cycle(
     legacy_rules_md = read_text_file(LEARNED_RULES_PATH, fallback="") if not structured_rules else ""
 
     threshold_str = f"{SEND_THRESHOLD:.2f}"
+    return_floor_str = f"{EVAL_OUTPUT_RETURN_THRESHOLD:.2f}"
     full_system_instruction = (
         f"{user_system_prompt}\n\n"
         "--- قرارداد فنی یکپارچه (یادگیری + ارزیابی دینامیک کل آگهی‌ها در یک مرحله) ---\n"
@@ -388,13 +419,15 @@ def run_unified_cycle(
         "گام ۲ (ارزیابی دینامیک و کامل همه‌ی آگهی‌ها): بلافاصله قوانین تازه‌یادگرفته‌شده را همراه با user_profile، "
         "active_learned_rules، known_company_reputations و all_past_anchor_examples اعمال کن و "
         "متن کامل تک‌تک آگهی‌های موجود در new_jobs_to_compare_dynamically را بخوان و مقایسه دینامیک کن. "
-        "برای تک‌تک آگهی‌ها دقیقاً یک آبجکت در evaluations با همان job_id برگردان. "
-        "هیچ آگهی‌ای را به دلیل suspicion_level حذف نکن؛ فقط علامت‌گذاری کن.\n"
-        f"بهینه‌سازی خروجی برای تعداد بالای آگهی: برای هر آگهی با fit_probability >= {threshold_str} "
-        "(آستانه ارسال به کاربر)، فیلدهای tradeoff_analysis، contextual_weight_shift، red_flags و telegram_summary را "
-        "کامل، دقیق و کاربردی بنویس؛ اما برای آگهی‌هایی که پس از خواندن متن کاملشان واضحاً زیر آستانه "
-        f"({threshold_str}) هستند، tradeoff_analysis را بسیار کوتاه (۵ تا ۱۰ کلمه) بنویس و contextual_weight_shift "
-        "و telegram_summary را رشته خالی بگذار تا خروجی JSON به سقف توکن نخورد."
+        "هیچ آگهی‌ای را به دلیل suspicion_level حذف نکن؛ فقط علامت‌گذاری کن. "
+        "در فیلد total_jobs_reviewed دقیقاً تعداد کل آگهی‌های این بسته که متن کاملشان را بررسی کردی بنویس.\n"
+        f"بهینه‌سازی حیاتی خروجی JSON برای تعداد بالای آگهی: در لیست evaluations **فقط** آگهی‌هایی را برگردان که "
+        f"پس از خواندن متن کاملشان امتیاز fit_probability آن‌ها حداقل {return_floor_str} باشد "
+        f"(یعنی ۱۰۰٪ آگهی‌های بالای آستانه ارسال {threshold_str} به علاوه موارد مرزی بین {return_floor_str} تا {threshold_str}). "
+        f"آگهی‌هایی که پس از خواندن متن کاملشان واضحاً زیر {return_floor_str} (نامناسب قطعی) هستند را اصلاً در لیست evaluations نیاور "
+        "(کد به‌صورت خودکار آن‌ها را به عنوان بررسی‌شده و نامناسب ثبت می‌کند تا خروجی JSON سریع، دقیق و بدون قطع‌شدگی باشد). "
+        f"برای آگهی‌های با fit_probability >= {threshold_str} فیلدهای tradeoff_analysis، contextual_weight_shift، "
+        "red_flags و telegram_summary را کامل، دقیق و کاربردی بنویس."
     )
 
     # محاسبه بودجه امن برای فیدبک‌های مرجع (نهایتاً ۵۰٪ بودجه امن کل تا همیشه جا برای آگهی‌ها بماند)
@@ -447,16 +480,23 @@ def run_unified_cycle(
         attempts = 2
 
         for attempt in range(attempts):
+            t_call = time.perf_counter()
             try:
                 _log(f"[INFO] Sending unified request to {tier_label}...")
                 result = _call_tier(tier, full_system_instruction, payload_json)
+                if jobs and result.total_jobs_reviewed == 0 and not result.evaluations:
+                    raise ValueError("Model returned 0 reviewed jobs and 0 evaluations for non-empty batch.")
                 usage_count = record_api_usage(tier_label)
-                _log(f"[INFO] Success from {tier_label} (today PT calls: {usage_count})")
+                _log(
+                    f"[INFO] Success from {tier_label} in {time.perf_counter()-t_call:.1f}s | "
+                    f"reviewed={result.total_jobs_reviewed or len(jobs)} | returned_evals={len(result.evaluations)} | "
+                    f"today PT calls: {usage_count}"
+                )
                 return result, tier_label, is_fallback
             except Exception as exc:
                 can_fallback, should_retry = _is_quota_or_transient_error(exc)
                 _log(
-                    f"[WARN] Model error on {tier_label}: {type(exc).__name__}",
+                    f"[WARN] Model error on {tier_label} after {time.perf_counter()-t_call:.1f}s: {type(exc).__name__}",
                     f"خطا در {tier_label}: {exc}",
                 )
 

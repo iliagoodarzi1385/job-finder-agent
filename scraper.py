@@ -446,8 +446,8 @@ async def _scrape_via_direct_api_async(
     - استخراج ۱۰۰٪ آگهی‌های پنجره زمانی با متن کامل، بدون فیلتر تیتری و بدون سقف ۲۵تایی.
     """
     limits = httpx.Limits(
-        max_connections=max(6, DETAIL_FETCH_CONCURRENCY + 1),
-        max_keepalive_connections=max(6, DETAIL_FETCH_CONCURRENCY + 1),
+        max_connections=max(14, DETAIL_FETCH_CONCURRENCY + 2),
+        max_keepalive_connections=max(12, DETAIL_FETCH_CONCURRENCY + 2),
     )
 
     all_candidates: list[dict] = []
@@ -455,11 +455,12 @@ async def _scrape_via_direct_api_async(
     total_in_window = 0
     pages_fetched = 0
     rate_limit_hits = 0
+    t_scrape = time.perf_counter()
 
     async with httpx.AsyncClient(
         proxy=proxy_url or None,
         headers=DIVAR_API_HEADERS,
-        timeout=httpx.Timeout(25.0, connect=12.0),
+        timeout=httpx.Timeout(20.0, connect=10.0),
         limits=limits,
         http2=False,
     ) as client:
@@ -537,6 +538,14 @@ async def _scrape_via_direct_api_async(
                 lpd_str = pag_data.get("last_post_date") or pdata.get("last_post_date")
                 lpd_ts = _parse_iso_utc(lpd_str)
 
+                if pages_fetched == 1 or pages_fetched % 5 == 0 or (lpd_ts is not None and lpd_ts < since_utc_ts):
+                    age_m = round((time.time() - lpd_ts) / 60.0, 1) if lpd_ts else -1
+                    print(
+                        f"[INFO] Scraper list: page={pages_fetched} | unique={total_in_window} | "
+                        f"new={len(all_candidates)} | boundary_age_min={age_m} | elapsed={time.perf_counter()-t_scrape:.1f}s",
+                        flush=True,
+                    )
+
                 if lpd_ts is not None and lpd_ts < since_utc_ts:
                     past_boundary_pages += 1
                     # یک صفحه اضافه پس از عبور از مرز زمان می‌خوانیم تا آگهی‌های لب‌مرزی/نردبانی جا نمانند
@@ -553,14 +562,21 @@ async def _scrape_via_direct_api_async(
                 await asyncio.sleep(random.uniform(0.10, 0.25))
 
         # دریافت هم‌زمان و کنترل‌شده متن ۱۰۰٪ کامل تک‌تک آگهی‌های جدید
+        print(
+            f"[INFO] Scraper details start: fetching {len(all_candidates)} full-text jobs (concurrency={DETAIL_FETCH_CONCURRENCY})...",
+            flush=True,
+        )
         sem = asyncio.Semaphore(DETAIL_FETCH_CONCURRENCY)
         succeeded: list[dict] = []
         failed: list[dict] = []
+        completed_count = 0
+        total_to_fetch = len(all_candidates)
 
         async def _fetch_detail(job: dict):
-            nonlocal rate_limit_hits
+            nonlocal rate_limit_hits, completed_count
             url = DIVAR_DETAIL_API_BASE + job["id"]
             async with sem:
+                handled = False
                 try:
                     resp = await _request_with_retry(
                         client,
@@ -575,15 +591,25 @@ async def _scrape_via_direct_api_async(
                                 job["title"] = title
                             job["raw_text"] = full_text  # متن ۱۰۰٪ کامل، بدون برش ۵۰۰۰ کاراکتر
                             succeeded.append(job)
-                            return
+                            handled = True
                     elif resp.status_code == 404:
                         # آگهی توسط دیوار یا کارفرما حذف شده است
-                        return
+                        handled = True
                     elif resp.status_code == 429:
                         rate_limit_hits += 1
                 except Exception:
                     pass
-                failed.append(job)
+                finally:
+                    if not handled:
+                        failed.append(job)
+                    completed_count += 1
+                    if completed_count % 100 == 0 or completed_count == total_to_fetch:
+                        print(
+                            f"[INFO] Scraper details progress: {completed_count}/{total_to_fetch} | "
+                            f"ok={len(succeeded)} | failed={len(failed)} | 429={rate_limit_hits} | "
+                            f"elapsed={time.perf_counter()-t_scrape:.1f}s",
+                            flush=True,
+                        )
 
         if all_candidates:
             await asyncio.gather(*(_fetch_detail(job) for job in all_candidates))

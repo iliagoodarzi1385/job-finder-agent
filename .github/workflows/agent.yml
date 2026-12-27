@@ -23,7 +23,7 @@ jobs:
   run-agent:
     if: github.event_name != 'schedule' || vars.EXTERNAL_CRON_ENABLED != 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
 
     steps:
       - name: Checkout public engine repository
@@ -55,6 +55,7 @@ jobs:
 
       - name: Run AI Agent (Privacy-Safe Logs)
         env:
+          PYTHONUNBUFFERED: '1'
           PRIVACY_LOGS: 'true'
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
@@ -62,7 +63,7 @@ jobs:
           TELEGRAM_GROUP_ID: ${{ secrets.TELEGRAM_GROUP_ID }}
           JOB_SITE_STORAGE_B64: ${{ secrets.JOB_SITE_STORAGE_B64 }}
           IRAN_PROXY: ${{ secrets.IRAN_PROXY }}
-        run: python main.py
+        run: python -u main.py
 
       - name: Commit updated memory strictly to private data repository
         run: |

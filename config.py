@@ -45,7 +45,7 @@ EMBEDDING_DIM = 768
 # از اجرای دوم به بعد، دقیقاً از زمان شروع اجرای قبلی تا الان (+ حاشیه کوچک هم‌پوشانی امن بدون تکرار) را می‌خواند.
 INITIAL_LOOKBACK_HOURS = 2.0
 TIME_WINDOW_OVERLAP_MINUTES = 10  # حاشیه اطمینان برای آگهی‌های لب‌مرزی؛ تکراری‌ها از seen_jobs خودکار رد می‌شوند
-DETAIL_FETCH_CONCURRENCY = 8      # تعداد درخواست هم‌زمان کنترل‌شده برای خواندن JSON جزئیات (۰ خطای 429 در تست زنده)
+DETAIL_FETCH_CONCURRENCY = 12     # تعداد درخواست هم‌زمان کنترل‌شده برای خواندن JSON جزئیات
 DETAIL_FETCH_RETRIES = 4          # تعداد تلاش مجدد واقعی برای آگهی‌هایی که خطای شبکه/429 بدهند
 
 # --- تنظیمات حافظه معنایی (بدون سقف عددی برای فیدبک‌ها و بدون سقف ۳۵ برای قوانین فعال) ---
@@ -54,12 +54,13 @@ LEXICAL_TITLE_REPOST_THRESHOLD = 0.85
 LEXICAL_BODY_REPOST_THRESHOLD = 0.82
 
 # محدودیت ۷ (تنها برای امبدینگ، جهت نخوردن به سقف 30K TPM مدل امبدینگ — هلیوم متن ۱۰۰٪ کامل را می‌گیرد)
-EMBEDDING_JOB_CHAR_LIMIT = 1500
-EMBEDDING_FEEDBACK_JOB_CHAR_LIMIT = 500
-EMBEDDING_SAFE_TOKENS_PER_CHUNK = 14000  # زیر سقف 30K TPM رایگان gemini-embedding-2
+EMBEDDING_JOB_CHAR_LIMIT = 350
+EMBEDDING_FEEDBACK_JOB_CHAR_LIMIT = 400
+EMBEDDING_SAFE_TOKENS_PER_CHUNK = 22000  # زیر سقف 30K TPM رایگان gemini-embedding-2
 
 # نگهبان ایمنی خودکار برای سقف فیزیکی 250K TPM گوگل (جایگزین BATCH_SIZE=25 و سقف ۵+۲ فیدبک)
-SAFE_INPUT_TOKEN_BUDGET = 180000
+SAFE_INPUT_TOKEN_BUDGET = 160000
+EVAL_OUTPUT_RETURN_THRESHOLD = 0.12      # همه آگهی‌ها ۱۰۰٪ کامل خوانده می‌شوند؛ فقط موارد ≥۰.۱۲ در JSON خروجی برمی‌گردند تا خروجی به سقف توکن و تایم‌اوت نخورد
 
 # --- کنترل ریاضی نسبت منفی کاذب (FN) به مثبت کاذب (FP) و سطوح برچسب‌گذاری ---
 FN_TO_FP_COST_RATIO = 5.0
