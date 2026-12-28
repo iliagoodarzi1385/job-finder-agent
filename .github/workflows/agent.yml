@@ -23,7 +23,7 @@ jobs:
   run-agent:
     if: github.event_name != 'schedule' || vars.EXTERNAL_CRON_ENABLED != 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 55
 
     steps:
       - name: Checkout public engine repository

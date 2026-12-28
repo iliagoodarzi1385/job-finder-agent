@@ -14,6 +14,8 @@ from config import (
     DETAIL_FETCH_CONCURRENCY,
     DETAIL_FETCH_MIN_INTERVAL_SEC,
     DETAIL_FETCH_RETRIES,
+    MAX_DETAILS_PER_RUN,
+    MAX_SCRAPE_WALL_SECONDS,
     load_target_urls,
 )
 from vless_proxy import managed_proxy
@@ -439,16 +441,21 @@ async def _scrape_via_direct_api_async(
     seen_ids: set[str],
     since_utc_ts: float,
     proxy_url: str | None,
+    on_tokens_discovered=None,
+    get_unfetched_batch=None,
+    on_details_batch=None,
+    max_details_per_run: int | None = None,
+    max_wall_seconds: float | None = None,
 ) -> tuple[list[dict], list[dict], dict]:
     """
     موتور اصلی و پرسرعت اسکرپ دیوار بدون نیاز به مرورگر و بدون نیاز به کوکی لاگین (که منقضی می‌شود):
     - مستقیم روی api.divar.ir/v8/postlist/w/search و api.divar.ir/v8/posts-v2/web/{token}
     - با اتصال Keep-Alive روی پروکسی VLESS ایران (Xray-core)
-    - استخراج ۱۰۰٪ آگهی‌های پنجره زمانی با متن کامل، بدون فیلتر تیتری و بدون سقف ۲۵تایی.
+    - پشتیبانی کامل از صف پایدار (pending_jobs) و ذخیره تدریجی هر ۵۰ آگهی تا هیچ آگهی‌ای دوباره دانلود یا گم نشود.
     """
     limits = httpx.Limits(
-        max_connections=max(14, DETAIL_FETCH_CONCURRENCY + 2),
-        max_keepalive_connections=max(12, DETAIL_FETCH_CONCURRENCY + 2),
+        max_connections=max(10, DETAIL_FETCH_CONCURRENCY + 2),
+        max_keepalive_connections=max(8, DETAIL_FETCH_CONCURRENCY + 2),
     )
 
     all_candidates: list[dict] = []
@@ -490,8 +497,8 @@ async def _scrape_via_direct_api_async(
             past_boundary_pages = 0
             prev_lpd_str = None
 
-            # سقف ایمنی ۲۰۰ صفحه (~۴۸۰۰ آگهی) فقط برای جلوگیری از حلقه بی‌نهایت در خطای سرور دیوار
-            for _ in range(200):
+            # سقف ایمنی ۲۵۰ صفحه (~۶۰۰۰ آگهی) فقط برای جلوگیری از حلقه بی‌نهایت در خطای سرور دیوار
+            for _ in range(250):
                 resp = await _request_with_retry(
                     client,
                     "POST",
@@ -562,22 +569,52 @@ async def _scrape_via_direct_api_async(
                 payload["pagination_data"] = pag_data
                 await asyncio.sleep(random.uniform(0.10, 0.25))
 
-        # دریافت هم‌زمان با تنظیم‌کننده نرخ (Rate Pacer) و توقف هماهنگ در صورت 429 تا دیوار محدود نکند
+        # قفل فوری همه توکن‌های کشف‌شده در صف پایدار (pending_jobs) پیش از شروع دانلود جزئیات
+        if on_tokens_discovered is not None:
+            on_tokens_discovered(all_candidates)
+
+        # تعیین لیست جزئیاتی که در این نوبت دانلود می‌شوند (از صف پایدار یا مستقیماً از all_candidates)
+        if get_unfetched_batch is not None:
+            to_fetch_list = get_unfetched_batch(max_details_per_run or MAX_DETAILS_PER_RUN)
+        else:
+            to_fetch_list = list(all_candidates[:max_details_per_run]) if max_details_per_run else list(all_candidates)
+
+        # دریافت هم‌زمان با تنظیم‌کننده نرخ تطبیقی (~۱ درخواست/ثانیه هماهنگ با سقف دیوار) و ذخیره تدریجی هر ۵۰ مورد
         print(
-            f"[INFO] Scraper details start: fetching {len(all_candidates)} full-text jobs "
+            f"[INFO] Scraper details start: fetching {len(to_fetch_list)} full-text jobs "
             f"(concurrency={DETAIL_FETCH_CONCURRENCY}, interval={DETAIL_FETCH_MIN_INTERVAL_SEC}s)...",
             flush=True,
         )
         sem = asyncio.Semaphore(DETAIL_FETCH_CONCURRENCY)
         pace_lock = asyncio.Lock()
+        flush_lock = asyncio.Lock()
         current_interval = float(DETAIL_FETCH_MIN_INTERVAL_SEC)
         clean_streak = 0
         next_launch_at = 0.0
         cooldown_until = 0.0
         succeeded: list[dict] = []
         failed: list[dict] = []
+        deleted_404_ids: list[str] = []
+        pending_flush_ok: list[dict] = []
+        pending_flush_404: list[str] = []
         completed_count = 0
-        total_to_fetch = len(all_candidates)
+        skipped_by_budget = 0
+        total_to_fetch = len(to_fetch_list)
+        detail_deadline = (time.perf_counter() + float(max_wall_seconds)) if max_wall_seconds else None
+
+        async def _flush_buffer(force: bool = False):
+            if on_details_batch is None:
+                return
+            async with flush_lock:
+                if not force and (len(pending_flush_ok) + len(pending_flush_404)) < 50:
+                    return
+                if not pending_flush_ok and not pending_flush_404:
+                    return
+                ok_copy = list(pending_flush_ok)
+                del_copy = list(pending_flush_404)
+                pending_flush_ok.clear()
+                pending_flush_404.clear()
+            on_details_batch(ok_copy, del_copy)
 
         async def _wait_for_slot():
             nonlocal next_launch_at
@@ -590,12 +627,22 @@ async def _scrape_via_direct_api_async(
                 await asyncio.sleep(wait_s)
 
         async def _fetch_detail(job: dict):
-            nonlocal rate_limit_hits, completed_count, cooldown_until, current_interval, clean_streak
+            nonlocal rate_limit_hits, completed_count, cooldown_until, current_interval, clean_streak, skipped_by_budget
+            if detail_deadline is not None and time.perf_counter() >= detail_deadline:
+                skipped_by_budget += 1
+                return
             url = DIVAR_DETAIL_API_BASE + job["id"]
             async with sem:
+                if detail_deadline is not None and time.perf_counter() >= detail_deadline:
+                    skipped_by_budget += 1
+                    return
                 handled = False
                 try:
                     for attempt in range(1, DETAIL_FETCH_RETRIES + 1):
+                        if detail_deadline is not None and time.perf_counter() >= detail_deadline:
+                            skipped_by_budget += 1
+                            handled = True
+                            break
                         await _wait_for_slot()
                         try:
                             resp = await client.get(url)
@@ -607,8 +654,8 @@ async def _scrape_via_direct_api_async(
 
                         if resp.status_code == 200:
                             clean_streak += 1
-                            if clean_streak >= 30 and current_interval > 0.30:
-                                current_interval = max(0.30, round(current_interval - 0.02, 3))
+                            if clean_streak >= 35 and current_interval > 0.65:
+                                current_interval = max(0.65, round(current_interval - 0.03, 3))
                                 clean_streak = 0
                             title, full_text = extract_full_text_from_divar_json(resp.json())
                             if full_text:
@@ -616,17 +663,19 @@ async def _scrape_via_direct_api_async(
                                     job["title"] = title
                                 job["raw_text"] = full_text  # متن ۱۰۰٪ کامل، بدون برش ۵۰۰۰ کاراکتر
                                 succeeded.append(job)
+                                pending_flush_ok.append(job)
                                 handled = True
                             break
                         if resp.status_code == 404:
                             # آگهی توسط دیوار یا کارفرما حذف شده است
+                            deleted_404_ids.append(job["id"])
+                            pending_flush_404.append(job["id"])
                             handled = True
                             break
                         if resp.status_code == 429:
                             rate_limit_hits += 1
                             clean_streak = 0
-                            current_interval = min(0.75, round(current_interval + 0.06, 3))
-                            # توقف کوتاه و هماهنگ برای همه ورکرها تا موج 429 فوراً بخوابد
+                            current_interval = min(1.15, round(current_interval + 0.08, 3))
                             pause_s = min(10.0, 2.5 * attempt + random.uniform(0.3, 1.0))
                             cooldown_until = max(cooldown_until, time.perf_counter() + pause_s)
                             if attempt < DETAIL_FETCH_RETRIES:
@@ -643,16 +692,20 @@ async def _scrape_via_direct_api_async(
                     if not handled:
                         failed.append(job)
                     completed_count += 1
+                    if completed_count % 50 == 0:
+                        await _flush_buffer(force=False)
                     if completed_count % 100 == 0 or completed_count == total_to_fetch:
                         print(
                             f"[INFO] Scraper details progress: {completed_count}/{total_to_fetch} | "
-                            f"ok={len(succeeded)} | failed={len(failed)} | 429={rate_limit_hits} | "
+                            f"ok={len(succeeded)} | failed={len(failed)} | 404={len(deleted_404_ids)} | "
+                            f"429={rate_limit_hits} | interval={current_interval:.2f}s | "
                             f"elapsed={time.perf_counter()-t_scrape:.1f}s",
                             flush=True,
                         )
 
-        if all_candidates:
-            await asyncio.gather(*(_fetch_detail(job) for job in all_candidates))
+        if to_fetch_list:
+            await asyncio.gather(*(_fetch_detail(job) for job in to_fetch_list))
+            await _flush_buffer(force=True)
 
     stats = {
         "mode": "direct_api_httpx",
@@ -660,8 +713,11 @@ async def _scrape_via_direct_api_async(
         "list_pages_fetched": pages_fetched,
         "total_in_window": total_in_window,
         "new_discovered": len(all_candidates),
+        "details_attempted": total_to_fetch,
         "new_full_fetched": len(succeeded),
+        "deleted_404": len(deleted_404_ids),
         "failed_details": len(failed),
+        "deferred_by_budget": skipped_by_budget,
         "rate_limit_429": rate_limit_hits,
     }
     return succeeded, failed, stats
@@ -846,6 +902,58 @@ def _scrape_via_patchright_fallback(
         "elapsed_sec": round(time.perf_counter() - t_start, 2),
     }
     return succeeded, None, stats
+
+
+def scrape_and_queue_divar_jobs(
+    known_ids: set[str],
+    since_utc_ts: float,
+    on_tokens_discovered,
+    get_unfetched_batch,
+    on_details_batch,
+    max_details_per_run: int = MAX_DETAILS_PER_RUN,
+    max_wall_seconds: float = MAX_SCRAPE_WALL_SECONDS,
+) -> tuple[str | None, dict]:
+    """
+    اسکرپ ضد-گلوله‌برفی با صف پایدار pending_jobs:
+    ۱) ابتدا تمام توکن‌های بازه زمانی را (~۱ دقیقه) کشف و با on_tokens_discovered در دیتابیس قفل می‌کند.
+    ۲) سپس تا سقف ایمن هر نوبت (max_details_per_run / max_wall_seconds) متن ۱۰۰٪ کامل آگهی‌های صف را
+       می‌خواند و هر ۵۰ مورد یک‌بار در دیتابیس ذخیره می‌کند.
+    """
+    t_start = time.perf_counter()
+    target_urls = load_target_urls()
+
+    try:
+        with managed_proxy() as resolved_proxy_url:
+            _, _, stats = asyncio.run(
+                _scrape_via_direct_api_async(
+                    target_urls=target_urls,
+                    seen_ids=known_ids,
+                    since_utc_ts=since_utc_ts,
+                    proxy_url=resolved_proxy_url,
+                    on_tokens_discovered=on_tokens_discovered,
+                    get_unfetched_batch=get_unfetched_batch,
+                    on_details_batch=on_details_batch,
+                    max_details_per_run=max_details_per_run,
+                    max_wall_seconds=max_wall_seconds,
+                )
+            )
+            stats["elapsed_sec"] = round(time.perf_counter() - t_start, 2)
+
+            if stats["total_in_window"] == 0 and stats["list_pages_fetched"] <= 1 and stats["details_attempted"] == 0:
+                return (
+                    "هیچ آگهی‌ای از API دیوار دریافت نشد (احتمال محدودیت IP پروکسی ایران یا تغییر موقت دیوار).",
+                    stats,
+                )
+
+            return None, stats
+
+    except Exception as e:
+        safe_detail = re.sub(r"vless://\S+", "vless://<redacted>", str(e))[:240]
+        detail_suffix = f" ({safe_detail})" if safe_detail else ""
+        return (
+            f"خطا در اتصال یا اسکرپ دیوار از طریق پروکسی ایران: {type(e).__name__}{detail_suffix}",
+            {"elapsed_sec": round(time.perf_counter() - t_start, 2)},
+        )
 
 
 def scrape_new_divar_jobs(

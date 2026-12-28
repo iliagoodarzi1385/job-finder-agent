@@ -4,8 +4,12 @@ from config import (
     EMBEDDING_FEEDBACK_JOB_CHAR_LIMIT,
     EMBEDDING_JOB_CHAR_LIMIT,
     LABEL_UNSUITABLE_JOB,
+    MAX_DETAILS_PER_RUN,
+    MAX_EVAL_JOBS_PER_RUN,
+    MAX_SCRAPE_WALL_SECONDS,
     PRIVACY_LOGS,
     SEND_THRESHOLD,
+    SOFT_RUN_DEADLINE_SECONDS,
     TOP_JOB_THRESHOLD,
     classify_job_tier,
 )
@@ -14,24 +18,31 @@ from memory import (
     PROFILE_PATH,
     SYSTEM_PROMPT_PATH,
     apply_rule_operations,
+    delete_pending_jobs,
+    enqueue_pending_jobs,
     find_all_anchor_examples_ranked,
     find_similar_reposts,
     get_active_learned_rules,
     get_entity_reputations,
     get_job_by_id_or_msg,
+    get_pending_job_ids,
+    get_pending_queue_counts,
+    get_ready_pending_jobs,
     get_scan_since_timestamp,
     get_seen_job_ids,
     get_today_api_usage,
+    get_unfetched_pending_jobs,
     get_vector_counts,
     init_db,
     log_feedback,
     read_text_file,
     save_evaluated_job,
     save_feedback_embedding,
+    save_pending_job_details,
     set_last_scan_started_timestamp,
     upsert_entity_reputation,
 )
-from scraper import scrape_new_divar_jobs
+from scraper import scrape_and_queue_divar_jobs
 from telegram_io import (
     fetch_new_feedbacks,
     reply_in_group,
@@ -79,7 +90,7 @@ def _collect_and_embed_feedbacks() -> list[dict]:
         )
         texts_to_embed.append(f"شغل: {job_context}\nفیدبک کاربر: {fb['feedback_text']}")
 
-    vectors = embed_texts(texts_to_embed)
+    vectors = embed_texts(texts_to_embed, max_wall_seconds=35.0)
     for item, vec in zip(enriched, vectors):
         save_feedback_embedding(item["fb_db_id"], vec)
 
@@ -104,49 +115,72 @@ def _apply_reflection_outputs(reflection, used_model_label: str, is_fallback: bo
 
 
 def main():
+    run_start_ts = time.perf_counter()
     init_db()
     _log(f"[INFO] Daily API usage (PT): {get_today_api_usage()}")
 
     # گام ۱: جمع‌آوری و امبدینگ فیدبک‌های جدید (بدون مصرف درخواست اضافه از هلیوم)
     pending_feedbacks = _collect_and_embed_feedbacks()
 
-    # گام ۲: اسکرپ ۱۰۰٪ آگهی‌های جدید از زمان شروع اجرای قبلی (یا ۲ ساعت قبل در اجرای اول)
+    # گام ۲: کشف ۱۰۰٪ آگهی‌های پنجره زمانی و قفل فوری آن‌ها در صف پایدار pending_jobs + دریافت متن کامل تا سقف ایمن نوبت
     scan_started_ts = time.time()
     since_ts = get_scan_since_timestamp(scan_started_ts)
     seen_ids = get_seen_job_ids()
-    _log(f"[INFO] Seen jobs in DB: {len(seen_ids)} | Window minutes: {round((scan_started_ts - since_ts) / 60, 1)}")
+    pending_ids = get_pending_job_ids()
+    known_ids = seen_ids | pending_ids
+    pre_unfetched, pre_ready = get_pending_queue_counts()
+    _log(
+        f"[INFO] Seen jobs in DB: {len(seen_ids)} | Pending queue before scrape: "
+        f"(unfetched={pre_unfetched}, ready={pre_ready}) | Window minutes: {round((scan_started_ts - since_ts) / 60, 1)}"
+    )
 
-    new_jobs, scrape_error, scrape_stats = scrape_new_divar_jobs(seen_ids=seen_ids, since_utc_ts=since_ts)
+    def _on_tokens_discovered(discovered: list[dict]):
+        added = enqueue_pending_jobs(discovered)
+        # چون تمام توکن‌های بازه زمانی با موفقیت کشف و در صف پایدار قفل شدند، مرز زمان جلو می‌رود تا هرگز گلوله‌برفی نشود
+        set_last_scan_started_timestamp(scan_started_ts)
+        _log(f"[INFO] Locked {added} newly discovered tokens into persistent pending_jobs queue.")
+
+    def _on_details_batch(ok_batch: list[dict], deleted_404_ids: list[str]):
+        if ok_batch:
+            save_pending_job_details(ok_batch)
+        if deleted_404_ids:
+            delete_pending_jobs(deleted_404_ids)
+
+    scrape_error, scrape_stats = scrape_and_queue_divar_jobs(
+        known_ids=known_ids,
+        since_utc_ts=since_ts,
+        on_tokens_discovered=_on_tokens_discovered,
+        get_unfetched_batch=get_unfetched_pending_jobs,
+        on_details_batch=_on_details_batch,
+        max_details_per_run=MAX_DETAILS_PER_RUN,
+        max_wall_seconds=MAX_SCRAPE_WALL_SECONDS,
+    )
     _log(f"[INFO] Scraper stats: {scrape_stats}")
 
     if scrape_error:
         _log("[WARN] Scraper returned an error (details sent to private Telegram).")
         send_alert(scrape_error, photo_path="debug_blocked.png")
-        new_jobs = []
-    else:
-        if scrape_stats.get("failed_details", 0) > 0:
-            send_alert(
-                f"در این نوبت دریافت متن کامل {scrape_stats['failed_details']} آگهی پس از چند تلاش ناموفق بود "
-                "و برای جلوگیری از ارزیابی ناقص، این موارد در نوبت بعدی دوباره بررسی می‌شوند."
-            )
 
-    if not new_jobs and not pending_feedbacks:
-        if not scrape_error:
-            set_last_scan_started_timestamp(scan_started_ts)
-        _log("[INFO] No new feedbacks and no new jobs; exiting with 0 Gemini requests.")
+    # برداشتن آگهی‌های دارای متن ۱۰۰٪ کامل از صف پایدار (شامل هم جدیدهای این نوبت و هم باقی‌مانده نوبت قبل در صورت اختلال)
+    ready_jobs = get_ready_pending_jobs(limit=MAX_EVAL_JOBS_PER_RUN)
+    mid_unfetched, mid_ready = get_pending_queue_counts()
+    _log(f"[INFO] Ready full-text jobs to evaluate this run: {len(ready_jobs)} (queue total: unfetched={mid_unfetched}, ready={mid_ready})")
+
+    if not ready_jobs and not pending_feedbacks:
+        _log("[INFO] No new feedbacks and no ready jobs; exiting with 0 Gemini requests.")
         return
 
-    # گام ۳: امبدینگ هوشمند پیش از جمنای (فقط وقتی حافظه برداری قبلی غیرخالی است؛ روی دیتابیس خالی ۰ ثانیه وقت می‌گیرد)
+    # گام ۳: امبدینگ هوشمند و سبک پیش از جمنای (فقط وقتی حافظه برداری غیرخالی است و بدون هدر دادن دقیقه روی 429)
     job_vec_count, fb_vec_count = get_vector_counts()
     job_vectors: list[list[float]] = []
-    if new_jobs:
-        if job_vec_count > 0 or fb_vec_count > 0:
-            job_texts = [f"{j['title']}\n{j['raw_text'][:EMBEDDING_JOB_CHAR_LIMIT]}" for j in new_jobs]
-            job_vectors = embed_texts(job_texts, max_wall_seconds=95.0)
+    if ready_jobs:
+        if fb_vec_count > 0 or (job_vec_count > 0 and len(ready_jobs) <= 250):
+            job_texts = [f"{j['title']}\n{j['raw_text'][:EMBEDDING_JOB_CHAR_LIMIT]}" for j in ready_jobs]
+            job_vectors = embed_texts(job_texts, max_wall_seconds=35.0)
         else:
-            _log("[INFO] Vector store empty; skipping pre-Gemini bulk embedding (relevant jobs will be embedded post-eval).")
+            _log("[INFO] Using instant lexical repost check pre-Gemini (qualifying jobs will be embedded post-eval).")
 
-        for idx, job in enumerate(new_jobs):
+        for idx, job in enumerate(ready_jobs):
             vec = job_vectors[idx] if idx < len(job_vectors) else None
             job["_embedding"] = vec
             job["repost_history"] = find_similar_reposts(
@@ -159,24 +193,33 @@ def main():
     # بازیابی همه فیدبک‌های مرجع بدون سقف عددی (مرتب‌شده بر اساس بیشترین شباهت معنایی)
     all_anchors = find_all_anchor_examples_ranked(job_embeddings=job_vectors)
 
-    # گام ۴: برنامه‌ریزی دسته‌ها فقط بر اساس سقف فیزیکی TPM گوگل (بدون BATCH_SIZE=25 ثابت!)
+    # گام ۴: برنامه‌ریزی دسته‌ها بر اساس سقف ایمن توکن (بدون BATCH_SIZE=25 ثابت)
     base_tokens = _estimate_tokens(
         read_text_file(SYSTEM_PROMPT_PATH, "")
         + read_text_file(PROFILE_PATH, "")
         + str(get_active_learned_rules())
     )
-    chunks = plan_job_chunks(new_jobs, base_context_tokens=base_tokens)
+    chunks = plan_job_chunks(ready_jobs, base_context_tokens=base_tokens)
     _log(f"[INFO] Planned unified Gemini requests for this run: {len(chunks)}")
 
     sendable_records: list[dict] = []
     rejected_count = 0
+    evaluated_total = 0
     chunks_succeeded = 0
     tpm_window_start = time.perf_counter()
     tpm_window_tokens = 0
 
     for chunk_idx, chunk in enumerate(chunks):
+        elapsed_run = time.perf_counter() - run_start_ts
+        if chunk_idx > 0 and elapsed_run >= SOFT_RUN_DEADLINE_SECONDS:
+            _log(
+                f"[WARN] Soft run deadline ({SOFT_RUN_DEADLINE_SECONDS}s) reached before chunk {chunk_idx + 1}/{len(chunks)}; "
+                "stopping cleanly to deliver Telegram results and commit queue."
+            )
+            break
+
         est_chunk_tokens = base_tokens + sum(_estimate_tokens(j["title"] + j["raw_text"]) for j in chunk)
-        # مدیریت هوشمند پنجره ۶۰ ثانیه‌ای 250K TPM: فقط وقتی جمع توکن دقیقه از ۲۲۰K بگذرد صبر می‌کند
+        # مدیریت هوشمند پنجره ۶۰ ثانیه‌ای 250K TPM
         if chunk_idx > 0 and tpm_window_tokens + est_chunk_tokens > 220000:
             elapsed_w = time.perf_counter() - tpm_window_start
             if elapsed_w < 62.0:
@@ -189,7 +232,6 @@ def main():
 
         chunk_feedbacks = pending_feedbacks if chunk_idx == 0 else []
         chunk_map = {j["id"]: j for j in chunk}
-        # خواندن تازه اعتبار شرکت‌ها در ابتدای هر دسته (اگر بیش از ۱ دسته بود تغییرات دسته ۱ اعمال می‌شود)
         entity_reps = get_entity_reputations()
 
         try:
@@ -202,7 +244,7 @@ def main():
             chunks_succeeded += 1
         except Exception as e:
             _log(f"[ERROR] Unified cycle failed on chunk {chunk_idx + 1}: {type(e).__name__}")
-            send_alert(f"خطا در تحلیل یکپارچه (تمام مدل‌های زنجیره جایگزین ناموفق بودند): {e}")
+            send_alert(f"خطا در تحلیل یکپارچه بسته {chunk_idx + 1} (آگهی‌های این بسته در صف انتظار محفوظ ماندند و نوبت بعد دوباره تحلیل می‌شوند): {e}")
             continue
 
         if is_fallback and chunk_idx == 0:
@@ -215,11 +257,13 @@ def main():
             _apply_reflection_outputs(cycle_result.reflection, used_model_label, is_fallback)
 
         returned_ids: set[str] = set()
+        rejected_ids_to_clear: list[str] = []
         for ev in cycle_result.evaluations:
             job = chunk_map.get(ev.job_id)
             if not job or ev.job_id in returned_ids:
                 continue
             returned_ids.add(ev.job_id)
+            evaluated_total += 1
 
             if ev.fit_probability >= SEND_THRESHOLD:
                 sendable_records.append(
@@ -243,11 +287,13 @@ def main():
                     embedding=job.get("_embedding"),
                     tier_label=LABEL_UNSUITABLE_JOB,
                 )
+                rejected_ids_to_clear.append(job["id"])
 
         # ثبت آگهی‌هایی که متن کاملشان توسط مدل خوانده شد ولی به‌خاطر امتیاز قطعی زیر 0.12 در خروجی فشرده نیامدند
         for job in chunk:
             if job["id"] in returned_ids:
                 continue
+            evaluated_total += 1
             rejected_count += 1
             save_evaluated_job(
                 job=job,
@@ -259,20 +305,20 @@ def main():
                 embedding=job.get("_embedding"),
                 tier_label=LABEL_UNSUITABLE_JOB,
             )
+            rejected_ids_to_clear.append(job["id"])
 
-    # امبدینگ سریع آگهی‌های برگزیده/مرزی که هنوز بردار ندارند (معمولاً زیر ۱۰۰ مورد = ۱ درخواست ۱ ثانیه‌ای)
+        if rejected_ids_to_clear:
+            delete_pending_jobs(rejected_ids_to_clear)
+
+    # امبدینگ سریع آگهی‌های برگزیده که هنوز بردار ندارند (۱ درخواست ۱ ثانیه‌ای)
     need_emb_recs = [r for r in sendable_records if not r["job"].get("_embedding")]
     if need_emb_recs:
         post_texts = [f"{r['job']['title']}\n{r['job']['raw_text'][:EMBEDDING_JOB_CHAR_LIMIT]}" for r in need_emb_recs]
-        post_vecs = embed_texts(post_texts, max_wall_seconds=45.0)
+        post_vecs = embed_texts(post_texts, max_wall_seconds=35.0)
         for rec, vec in zip(need_emb_recs, post_vecs):
             rec["job"]["_embedding"] = vec
 
-    # فقط وقتی تمام بسته‌ها سالم تحلیل شدند، زمان شروع این نوبت را جلو می‌بریم تا هیچ آگهی‌ای در اختلال ۵۰۳ گوگل جا نماند
-    if not scrape_error and chunks_succeeded == len(chunks):
-        set_last_scan_started_timestamp(scan_started_ts)
-
-    # تغییر ۲ کد: مرتب‌سازی سراسری تمام آگهی‌های ارسالی نوبت بر اساس امتیاز (نزولی: بالاترین امتیاز اول)
+    # مرتب‌سازی سراسری تمام آگهی‌های ارسالی نوبت بر اساس امتیاز (نزولی: بالاترین امتیاز اول)
     sendable_records.sort(key=lambda it: it["ev"].fit_probability, reverse=True)
 
     top_records = [it for it in sendable_records if it["ev"].fit_probability >= TOP_JOB_THRESHOLD]
@@ -284,12 +330,12 @@ def main():
 
     total_sent = 0
     divider_sent = False
+    sent_ids_to_clear: list[str] = []
 
     for rec in sendable_records:
         job = rec["job"]
         ev = rec["ev"]
 
-        # تغییر ۳ کد: ارسال جداکننده دقیق میان پایان «🔵 آگهی برتر» و شروع «🟢 آگهی خوب»
         if top_records and good_records and not divider_sent and ev.fit_probability < TOP_JOB_THRESHOLD:
             send_tier_divider(top_count=len(top_records), good_count=len(good_records))
             divider_sent = True
@@ -313,15 +359,20 @@ def main():
             embedding=job.get("_embedding"),
             tier_label=rec["tier_label"],
         )
+        sent_ids_to_clear.append(job["id"])
 
-    # تغییر ۱ کد: ارسال فهرست تجمیعی و مرتب‌شده لینک تمام آگهی‌های خوب/برتر در انتهای نوبت
+    if sent_ids_to_clear:
+        delete_pending_jobs(sent_ids_to_clear)
+
     if sendable_records:
         send_good_jobs_digest(sendable_records)
 
+    rem_unfetched, rem_ready = get_pending_queue_counts()
     _log(
-        f"[INFO] Run complete | evaluated={len(new_jobs)} | "
-        f"top={len(top_records)} | good={len(good_records)} | "
-        f"unsuitable={rejected_count} | sent_to_telegram={total_sent}"
+        f"[INFO] Run complete in {time.perf_counter()-run_start_ts:.1f}s | chunks_ok={chunks_succeeded}/{len(chunks)} | "
+        f"evaluated={evaluated_total} | top={len(top_records)} | good={len(good_records)} | "
+        f"unsuitable={rejected_count} | sent_to_telegram={total_sent} | "
+        f"queue_remaining=(unfetched={rem_unfetched}, ready={rem_ready})"
     )
 
 

@@ -145,6 +145,15 @@ def init_db():
                     last_called_at TEXT,
                     PRIMARY KEY (pt_date, model_name)
                 );
+
+                CREATE TABLE IF NOT EXISTS pending_jobs (
+                    job_id TEXT PRIMARY KEY,
+                    url TEXT NOT NULL,
+                    title TEXT,
+                    raw_text TEXT DEFAULT '',
+                    discovered_at TEXT NOT NULL,
+                    fetched_at TEXT
+                );
                 """
             )
             # مهاجرت ایمن دیتابیس‌های موجود برای افزودن ستون tier_label (🔵 آگهی برتر / 🟢 آگهی خوب / 🟡 آگهی نامناسب)
@@ -213,6 +222,135 @@ def get_seen_job_ids() -> set[str]:
     try:
         rows = conn.execute("SELECT job_id FROM seen_jobs").fetchall()
         return {r[0] for r in rows}
+    finally:
+        conn.close()
+
+
+def get_pending_job_ids() -> set[str]:
+    conn, _ = _connect()
+    try:
+        rows = conn.execute("SELECT job_id FROM pending_jobs").fetchall()
+        return {r[0] for r in rows}
+    finally:
+        conn.close()
+
+
+def enqueue_pending_jobs(jobs: list[dict]) -> int:
+    """ثبت فوری توکن‌های تازه کشف‌شده در صف پایدار pending_jobs تا در خطای موقت هرگز دوباره اسکرپ یا گم نشوند."""
+    if not jobs:
+        return 0
+    now = _utc_now()
+    conn, _ = _connect()
+    added = 0
+    try:
+        with conn:
+            for j in jobs:
+                cur = conn.execute(
+                    """
+                    INSERT OR IGNORE INTO pending_jobs
+                    (job_id, url, title, raw_text, discovered_at, fetched_at)
+                    VALUES (?, ?, ?, '', ?, NULL)
+                    """,
+                    (j["id"], j["url"], (j.get("title") or "").strip() or "بدون عنوان", now),
+                )
+                if cur.rowcount > 0:
+                    added += 1
+        return added
+    finally:
+        conn.close()
+
+
+def get_unfetched_pending_jobs(limit: int = 650) -> list[dict]:
+    """خواندن آگهی‌های صف که هنوز متن کاملشان از دیوار گرفته نشده (به ترتیب قدیمی‌ترین اول برای تخلیه منظم)."""
+    conn, _ = _connect()
+    try:
+        rows = conn.execute(
+            """
+            SELECT job_id, url, title
+            FROM pending_jobs
+            WHERE COALESCE(raw_text, '') = ''
+            ORDER BY discovered_at ASC, rowid ASC
+            LIMIT ?
+            """,
+            (int(limit),),
+        ).fetchall()
+        return [
+            {"id": r[0], "url": r[1], "title": r[2] or "بدون عنوان", "raw_text": ""}
+            for r in rows
+        ]
+    finally:
+        conn.close()
+
+
+def save_pending_job_details(jobs: list[dict]):
+    """ذخیره تدریجی متن ۱۰۰٪ کامل آگهی‌های دریافت‌شده در pending_jobs تا هرگز دوباره دانلود نشوند."""
+    if not jobs:
+        return
+    now = _utc_now()
+    conn, _ = _connect()
+    try:
+        with conn:
+            for j in jobs:
+                conn.execute(
+                    """
+                    UPDATE pending_jobs
+                    SET title = ?, raw_text = ?, fetched_at = ?
+                    WHERE job_id = ?
+                    """,
+                    (j.get("title") or "بدون عنوان", j.get("raw_text") or "", now, j["id"]),
+                )
+    finally:
+        conn.close()
+
+
+def delete_pending_jobs(job_ids: list[str]):
+    """حذف آگهی‌های پردازش‌شده یا حذف‌شده (۴۰۴) از صف انتظار."""
+    if not job_ids:
+        return
+    conn, _ = _connect()
+    try:
+        with conn:
+            conn.executemany(
+                "DELETE FROM pending_jobs WHERE job_id = ?",
+                [(jid,) for jid in job_ids],
+            )
+    finally:
+        conn.close()
+
+
+def get_ready_pending_jobs(limit: int = 650) -> list[dict]:
+    """خواندن آگهی‌های دارای متن ۱۰۰٪ کامل که آماده ارسال به جمنای هستند."""
+    conn, _ = _connect()
+    try:
+        rows = conn.execute(
+            """
+            SELECT job_id, url, title, raw_text
+            FROM pending_jobs
+            WHERE COALESCE(raw_text, '') != ''
+            ORDER BY discovered_at ASC, rowid ASC
+            LIMIT ?
+            """,
+            (int(limit),),
+        ).fetchall()
+        return [
+            {"id": r[0], "url": r[1], "title": r[2] or "بدون عنوان", "raw_text": r[3]}
+            for r in rows
+        ]
+    finally:
+        conn.close()
+
+
+def get_pending_queue_counts() -> tuple[int, int]:
+    """برگرداندن تعداد (در انتظار دریافت متن کامل، آماده ارزیابی جمنای) در صف پایدار."""
+    conn, _ = _connect()
+    try:
+        unfetched = int(
+            conn.execute("SELECT COUNT(*) FROM pending_jobs WHERE COALESCE(raw_text, '') = ''").fetchone()[0]
+        )
+        ready = int(
+            conn.execute("SELECT COUNT(*) FROM pending_jobs WHERE COALESCE(raw_text, '') != ''").fetchone()[0]
+        )
+        return unfetched, ready
     finally:
         conn.close()
 

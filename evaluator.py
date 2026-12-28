@@ -145,24 +145,24 @@ class UnifiedCycleResult(BaseModel):
 
 # --- امبدینگ دسته‌ای هوشمند با Gemini Embedding 2 (مدیریت خودکار زیر سقف 30K TPM) ---
 
-def embed_texts(texts: list[str], max_wall_seconds: float = 95.0) -> list[list[float]]:
+def embed_texts(texts: list[str], max_wall_seconds: float = 35.0) -> list[list[float]]:
     """
     تبدیل متن‌ها به بردارهای امبدینگ جداگانه با gemini-embedding-2.
-    با برآورد دقیق توکن فارسی (~1.15 توکن/کاراکتر برای امبدینگ) جهت جلوگیری از 429 و سقف زمانی ایمن.
+    با بسته‌های سبک و برآورد دقیق توکن فارسی جهت جلوگیری از 429 و سقف زمانی ایمن.
     """
     if not texts:
         return []
 
     t_start = time.perf_counter()
-    cleaned = [(t or "").strip()[:800] or "empty" for t in texts]
+    cleaned = [(t or "").strip()[:500] or "empty" for t in texts]
 
-    # تقسیم هوشمند بر اساس تخمین دقیق‌تر توکن برای gemini-embedding-2 (زیر سقف 30K TPM و حداکثر ۱۰۰ آیتم در هر درخواست)
+    # تقسیم هوشمند بر اساس تخمین دقیق‌تر توکن برای gemini-embedding-2 (حداکثر ۶۰ آیتم و ۷۵۰۰ توکن در هر بسته)
     chunks: list[tuple[list[str], int]] = []
     current_chunk: list[str] = []
     current_tokens = 0
     for txt in cleaned:
-        est = max(1, int(len(txt) * 1.15))
-        if current_chunk and (current_tokens + est > EMBEDDING_SAFE_TOKENS_PER_CHUNK or len(current_chunk) >= 90):
+        est = max(1, int(len(txt) * 1.25))
+        if current_chunk and (current_tokens + est > EMBEDDING_SAFE_TOKENS_PER_CHUNK or len(current_chunk) >= 60):
             chunks.append((current_chunk, current_tokens))
             current_chunk = []
             current_tokens = 0
@@ -173,7 +173,7 @@ def embed_texts(texts: list[str], max_wall_seconds: float = 95.0) -> list[list[f
 
     _log(f"[INFO] Embedding {len(cleaned)} items in {len(chunks)} chunks...")
     all_vectors: list[list[float]] = []
-    client = _get_client(timeout_ms=60_000)
+    client = _get_client(timeout_ms=45_000)
     window_start = time.perf_counter()
     window_tokens = 0
 
@@ -182,8 +182,8 @@ def embed_texts(texts: list[str], max_wall_seconds: float = 95.0) -> list[list[f
             _log(f"[WARN] Embedding soft time budget ({int(max_wall_seconds)}s) reached at chunk {idx}/{len(chunks)}; falling back to lexical for remaining items.")
             break
 
-        # اگر با ارسال این تکه از ~25K توکن در این دقیقه رد می‌شویم، فقط به اندازه باقی‌مانده دقیقه صبر می‌کنیم
-        if window_tokens > 0 and window_tokens + est_tok > 25000:
+        # اگر با ارسال این تکه از ~16K توکن در این دقیقه رد می‌شویم، فقط به اندازه باقی‌مانده دقیقه (در صورت جا شدن در بودجه) صبر می‌کنیم
+        if window_tokens > 0 and window_tokens + est_tok > 16000:
             elapsed_w = time.perf_counter() - window_start
             if elapsed_w < 61.0:
                 pause_s = round(61.5 - elapsed_w, 1)
@@ -196,7 +196,7 @@ def embed_texts(texts: list[str], max_wall_seconds: float = 95.0) -> list[list[f
             window_tokens = 0
 
         chunk_ok = False
-        for attempt in range(3):
+        for attempt in range(2):
             try:
                 contents = [
                     types.Content(parts=[types.Part.from_text(text=txt)])
@@ -217,7 +217,10 @@ def embed_texts(texts: list[str], max_wall_seconds: float = 95.0) -> list[list[f
             except Exception as e:
                 msg = str(e).upper()
                 if "429" in msg or "RESOURCE_EXHAUSTED" in msg:
-                    wait_s = 32 if attempt == 0 else 62
+                    wait_s = 25
+                    if (time.perf_counter() - t_start) + wait_s > max_wall_seconds:
+                        _log(f"[WARN] Embedding 429 on chunk {idx + 1}/{len(chunks)}; budget reached, continuing with lexical.")
+                        break
                     _log(f"[INFO] Embedding 429 pause ({wait_s}s) on chunk {idx + 1}/{len(chunks)}")
                     time.sleep(wait_s)
                     window_start = time.perf_counter()
@@ -292,9 +295,9 @@ def _call_tier(tier: dict, system_instruction: str, payload_json: str) -> Unifie
 
     if tier["type"] == "model":
         # استفاده از generate_content_stream با include_thoughts=True:
-        # ۱) در زمان شلوغی سرور گوگل (503) ظرف ~۲۰ ثانیه خطا را می‌دهد و فوراً سراغ مدل جایگزین می‌رود (برخلاف interactions که ۳۸۰ ثانیه گیر می‌کرد)
+        # ۱) در زمان شلوغی سرور گوگل (503) سریع خطا را می‌دهد و فوراً سراغ مدل جایگزین می‌رود
         # ۲) حین تفکر و تولید JSON پیوسته تکه دیتا استریم می‌کند تا تایم‌اوت شبکه Azure/httpx هرگز فعال نشود
-        client = _get_client(timeout_ms=150_000)
+        client = _get_client(timeout_ms=180_000)
         resp_stream = client.models.generate_content_stream(
             model=tier["name"],
             contents=payload_json,
@@ -318,7 +321,7 @@ def _call_tier(tier: dict, system_instruction: str, payload_json: str) -> Unifie
         return UnifiedCycleResult.model_validate_json(_extract_json_string(raw_text))
 
     if tier["type"] == "agent":
-        client = _get_client(api_version="v1beta", timeout_ms=180_000)
+        client = _get_client(api_version="v1beta", timeout_ms=260_000)
         agent_instruction = (
             f"{system_instruction}\n\n"
             "--- الزام خروجی دقیق برای ایجنت ---\n"
@@ -334,7 +337,7 @@ def _call_tier(tier: dict, system_instruction: str, payload_json: str) -> Unifie
             environment="remote",
             system_instruction=agent_instruction,
             input=payload_json,
-            timeout=180.0,
+            timeout=260.0,
         )
         raw_text = _extract_interaction_text(interaction)
         return UnifiedCycleResult.model_validate_json(_extract_json_string(raw_text))
@@ -508,19 +511,22 @@ def run_unified_cycle(
                 )
                 return result, tier_label, is_fallback
             except Exception as exc:
+                elapsed_call = time.perf_counter() - t_call
                 can_fallback, should_retry = _is_quota_or_transient_error(exc)
                 _log(
-                    f"[WARN] Model error on {tier_label} after {time.perf_counter()-t_call:.1f}s: {type(exc).__name__}",
+                    f"[WARN] Model error on {tier_label} after {elapsed_call:.1f}s: {type(exc).__name__}",
                     f"خطا در {tier_label}: {exc}",
                 )
 
-                if should_retry and attempt == 0:
+                # اگر خطای ۵۰۳/تایم‌اوت بیش از ۲۵ ثانیه طول کشیده یا مدل بعدی موجود است، وقت را روی تکرار همان مدل شلوغ تلف نکن
+                has_next_tier = idx < len(MODEL_FALLBACK_CHAIN) - 1
+                if should_retry and attempt == 0 and elapsed_call < 25.0:
                     _log(f"[INFO] Retrying {tier_label} after {RETRY_WAIT_SECONDS}s...")
                     time.sleep(RETRY_WAIT_SECONDS)
                     continue
 
                 errors_log.append(f"{tier_label}: {type(exc).__name__}")
-                if idx < len(MODEL_FALLBACK_CHAIN) - 1:
+                if has_next_tier:
                     next_label = MODEL_FALLBACK_CHAIN[idx + 1]["label"]
                     _log(f"[INFO] Failing over to: {next_label}")
                     break
